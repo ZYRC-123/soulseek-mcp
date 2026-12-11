@@ -1,0 +1,34 @@
+# Example slskd configuration for soulseek-mcp
+# Copy to ~/.local/share/slskd/slskd.yml and fill in your own credentials.
+# Never commit your real slskd.yml to Git!
+
+soulseek:
+  # Tip: Use a separate username if you also run SoulseekQt on the same machine,
+  # because Soulseek only allows one active login per username at a time.
+  username: your_dedicated_slsk_username
+  password: your_strong_password
+  listen_port: 50300
+
+directories:
+  incomplete: /Users/yourname/Downloads/Soulseek-MCP/incomplete
+  downloads: /Users/yourname/Downloads/Soulseek-MCP
+
+shares:
+  directories:
+    # Share at least one music directory so peers with "no-share" bans allow downloads
+    - /Users/yourname/Downloads/Soulseek-MCP
+
+web:
+  port: 5030
+  ip_address: 127.0.0.1
+  https:
+    disabled: true
+  authentication:
+    disabled: false
+    username: slskd
+    password: change_this_web_password
+    api_keys:
+      mcp:
+        key: replace_with_long_random_api_key
+        role: administrator
+        cidr: 127.0.0.1/32,::1/128

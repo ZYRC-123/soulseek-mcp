@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+dist/
+build/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# Secrets & local runtime configs
+.env
+.env.*
+!.env.example
+slskd.yml
+*.local.yml
+*.log
+
+# Local binaries & downloads
+downloads/
+incomplete/
+bin/
+.DS_Store
