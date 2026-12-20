@@ -4,7 +4,7 @@
 
 一个 **AI-First（面向大模型优化）的 Soulseek MCP 服务器**，底层对接开源无头客户端 [`slskd`](https://github.com/slskd/slskd)。
 
-与直接把 `slskd` 数十个原始 OpenAPI 接口搬运给大模型、动辄用上千条零散文件路径撑爆上下文的做法不同，`soulseek-mcp` 围绕真实听歌/淘歌工作流抽象出 8 个精干的高层工具，覆盖**智能聚类挑源、整专/单曲下载、批量歌单预览入队、进度追踪与失败换源重试、本机 `slskd` 按需启停**。
+与直接把 `slskd` 数十个原始 OpenAPI 接口搬运给大模型、动辄用上千条零散文件路径撑爆上下文的做法不同，`soulseek-mcp` 围绕真实听歌/淘歌工作流抽象出 10 个精干的高层工具，覆盖**智能聚类挑源、完整曲目单缓存查看、整专或按曲部分下载、浏览同好共享目录、批量歌单预览入队、进度追踪与失败换源重试、本机 `slskd` 按需启停**。
 
 ## 为什么做 `soulseek-mcp`？
 
@@ -17,7 +17,8 @@
 ## 核心特性
 
 - **目录聚类 & 无格式偏见的可用性打分**：自动等待 P2P 搜索结果，按 `(Peer, 目录)` 聚合成完整专辑，过滤锁定/0 字节文件并做 Peer 多样性分散；默认不强加格式偏见，优先按**空闲上传槽位、队列长度、上传速度、完整度**综合排序，同时支持随时通过 `format_filter`（`"flac"`、`"lossless"`、`"mp3_320"`、`"mp3"` 等）和 `min_bitrate` 按需筛选。
-- **短 ID 候选缓存**：返回精简的 Top-N 摘要（`s1-c1`、`s1-c2`…），AI 只需传短 ID 就能精准入队整张专辑（含封面/`.cue`/`.log`），彻底告别冗长易错的 Windows 反斜杠路径。
+- **短 ID 候选缓存 & 零请求看全曲目单 & 挑歌部分下载**：搜索时将每个候选目录的完整文件列表缓存在内存中。遇到 32 首或 200 首的大合集，调用 `get_candidate_files(candidate_id)` 即可**零网络请求**直接看全曲目单与 1-based 编号，再用 `download_candidate(candidate_id, indices=[...]/filenames=[...])` 精准挑着下（不传则保持整张专辑下载）。
+- **直翻同好共享目录**：调用 `browse_user_directory(username, directory_prefix=...)` 直接浏览指定 Peer 的共享文件夹，支持路径前缀过滤与上限截断，遇到拒载或超时返回清晰提示。
 - **批量歌单/专辑匹配（默认先预览再入队）**：一次最多支持 50 条清单，为每首自动匹配 `#1` 主源和来自不同 Peer 的 `#2` 备选源；默认输出匹配预览表（`batch_id`），用户确认后调用 `enqueue_batch` 一键入队（也支持 `auto_enqueue=True` 直接开下）。
 - **下载监控与失败自动换源**：按进行中/排队中/已完成/失败汇总队列；取消卡死任务时自动兼容 `slskd 0.26.2` 的两步删除机制，并可自动排除原失败 Peer 重新搜寻新源。
 - **灵活的 `slskd` 生命周期**：既可连接 NAS / Docker / 远程服务器上已有的 `slskd`，也可开启 `SLSKD_AUTO_START=true` 实现**本机按需自动拉起**（独立进程脱离聊天会话，关对话也能挂后台下完）与有活跃下载保护的 `stop_service` 优雅停机。
@@ -133,7 +134,9 @@ uv run soulseek-mcp-init
 | `service_status` | 查看 `slskd` 连通性、Soulseek 登录状态、Web UI 地址与下载统计 |
 | `stop_service` | 优雅关闭本机 `slskd`（仍有活跃/排队下载时默认拦截并提示，除非 `force=True`） |
 | `search_music` | 搜索 Soulseek、聚合专辑目录并按可用性与完整度排序，返回 Top-N 短 ID（支持 `format_filter`、`min_bitrate`、`exclude_users`） |
-| `download_candidate` | 按 `candidate_id` 一键入队整张专辑（含封面/cue/log）或单曲 |
+| `get_candidate_files` | 零网络请求返回指定 `candidate_id` 缓存的完整文件清单与 1-based 编号（适合大专辑/合集挑歌） |
+| `download_candidate` | 按 `candidate_id` 一键入队整张专辑，或传入 `indices` / `filenames` 仅下载选定曲目（也支持 `username` + `files`） |
+| `browse_user_directory` | 调用 `slskd` 浏览指定 Peer 的共享目录，支持 `directory_prefix` 路径过滤与 `limit` 条数上限 |
 | `batch_search_playlist` | 批量搜索最多 50 首单曲或专辑，生成含 `#1` 主源与不同 Peer `#2` 备选源的预览表（默认 `auto_enqueue=False`） |
 | `enqueue_batch` | 确认入队批量预览中的全部或指定序号（支持指定条目改用 `#2` 备选源） |
 | `get_downloads` | 按进行中/排队中/已完成/失败汇总当前下载队列 |
@@ -142,6 +145,8 @@ uv run soulseek-mcp-init
 ### 对话示例
 
 - 「帮我在 Soulseek 找坂本龙一《Merry Christmas Mr. Lawrence》的 FLAC 完整专辑，选免排队速度快的」
+- 「先展开看一下 `s1-c1` 的完整曲目单，然后只下载第 1、4、7 首」
+- 「翻一下用户 `audiophile` 在 `Music/Ambient` 下的共享目录，看看还有哪些好专辑」
 - 「下载候选 `s1-c1`，连封面一起下」
 - 「按这个 10 首歌单搜一下 320kbps MP3，先出匹配预览表给我确认再下」
 - 「查一下下载队列，如果有超时的帮我取消并换个源重试」

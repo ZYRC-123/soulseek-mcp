@@ -5,6 +5,7 @@ from __future__ import annotations
 from soulseek_mcp.ranking import (
     BatchMatchEntry,
     CandidateStore,
+    parse_browse_response,
     rank_search_responses,
     split_remote_path,
 )
@@ -170,3 +171,116 @@ def test_candidate_store_ids_and_batch_eviction():
     b2 = store.save_batch([BatchMatchEntry(index=1, query="q2", primary=cands[2], backup=None)])
     assert store.get_batch(b1) is None
     assert store.get_batch(b2) is not None
+
+
+def test_candidate_indexed_files_and_partial_selection():
+    peer = _make_peer_response(
+        "boxset_peer",
+        [
+            {
+                "filename": r"Music\BoxSet\02 Second.flac",
+                "size": 20_000_000,
+                "length": 245,
+                "bitRate": 950,
+                "bitDepth": 16,
+                "sampleRate": 44100,
+            },
+            {
+                "filename": r"Music\BoxSet\01 First.flac",
+                "size": 15_000_000,
+                "length": 185,
+                "bitRate": 900,
+                "bitDepth": 16,
+                "sampleRate": 44100,
+            },
+            {
+                "filename": r"Music\BoxSet\03 Third.flac",
+                "size": 25_000_000,
+                "length": 3665,
+                "bitRate": 1000,
+            },
+            {
+                "filename": r"Music\BoxSet\cover.jpg",
+                "size": 500_000,
+            },
+        ],
+    )
+    cand = rank_search_responses([peer], query="BoxSet", mode="album")[0]
+    indexed = cand.indexed_files(include_extras=True)
+    assert [f["index"] for f in indexed] == [1, 2, 3, 4]
+    assert [f["basename"] for f in indexed] == [
+        "01 First.flac",
+        "02 Second.flac",
+        "03 Third.flac",
+        "cover.jpg",
+    ]
+    assert indexed[0]["duration"] == "3:05"
+    assert indexed[2]["duration"] == "1:01:05"
+    assert indexed[3]["kind"] == "extra"
+
+    # Partial select by 1-based indices + basename + case-insensitive full path
+    selected, bad_idx, bad_names = cand.select_files(
+        include_extras=True,
+        indices=[1, 99],
+        filenames=["03 Third.flac", "music/boxset/cover.jpg", "missing.flac"],
+    )
+    assert [split_remote_path(f.filename)[1] for f in selected] == [
+        "01 First.flac",
+        "03 Third.flac",
+        "cover.jpg",
+    ]
+    assert bad_idx == [99]
+    assert bad_names == ["missing.flac"]
+
+
+def test_parse_browse_response_filters_prefix_skips_locked_and_caps_limit():
+    raw = {
+        "directories": [
+            {
+                "name": r"@@music\Ambient\Brian Eno",
+                "files": [
+                    {
+                        "filename": "01 Music for Airports.flac",
+                        "size": 40_000_000,
+                        "length": 1020,
+                        "bitDepth": 16,
+                        "sampleRate": 44100,
+                        "isLocked": False,
+                    },
+                    {
+                        "filename": "02 Locked.flac",
+                        "size": 10_000_000,
+                        "isLocked": True,
+                    },
+                ],
+                "directories": [
+                    {
+                        "name": r"@@music\Ambient\Brian Eno\Bonus",
+                        "files": [
+                            {
+                                "filename": r"@@music\Ambient\Brian Eno\Bonus\03 Extra.flac",
+                                "size": 12_000_000,
+                                "length": 180,
+                            }
+                        ],
+                    }
+                ],
+            },
+            {
+                "name": r"@@music\Rock\Other",
+                "files": [{"filename": "01 Rock.mp3", "size": 5_000_000, "bitRate": 320}],
+            },
+        ],
+        "lockedDirectories": [{"name": "Private"}],
+    }
+
+    res = parse_browse_response(raw, directory_prefix="Ambient/Brian Eno", limit=1)
+    assert res["total_directories"] == 3
+    assert res["matched_directories_count"] == 2
+    assert res["locked_directory_count"] == 1
+    assert res["locked_files_skipped"] == 1
+    assert res["total_matching_files"] == 2
+    assert res["returned_files"] == 1
+    assert res["truncated"] is True
+    assert res["files"][0]["filename"] == r"@@music\Ambient\Brian Eno\01 Music for Airports.flac"
+    assert res["files"][0]["duration"] == "17:00"

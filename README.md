@@ -4,7 +4,7 @@ English | [中文文档](README_CN.md)
 
 An **AI-first Model Context Protocol (MCP) server** for Soulseek, powered by [`slskd`](https://github.com/slskd/slskd).
 
-Instead of dumping raw OpenAPI endpoints and thousands of ungrouped P2P file paths into your LLM context window, `soulseek-mcp` provides 8 cohesive, task-oriented tools designed specifically for conversational music discovery, smart source selection, and reliable background downloading.
+Instead of dumping raw OpenAPI endpoints and thousands of ungrouped P2P file paths into your LLM context window, `soulseek-mcp` provides 10 cohesive, task-oriented tools designed specifically for conversational music discovery, smart source selection, partial album downloads, peer browsing, and reliable background downloading.
 
 ## Why `soulseek-mcp`?
 
@@ -17,7 +17,8 @@ Instead of dumping raw OpenAPI endpoints and thousands of ungrouped P2P file pat
 ## Features
 
 - **Smart Clustering & Availability-First Ranking**: Automatically waits for P2P responses, clusters album folders per peer, filters locked/0-byte files, diversifies peers, and ranks by **free upload slot, queue length, upload speed, and completeness** — with no fixed audio format bias unless you ask for one (`format_filter="flac"`, `"lossless"`, `"mp3_320"`, `"mp3"`, etc.).
-- **Short Candidate IDs**: Returns compact Top-N summaries (`s1-c1`, `s1-c2`, ...) so AI clients can enqueue entire album folders (including cover/cue/log extras) cleanly without copying error-prone Windows backslash paths.
+- **Short Candidate IDs & Instant Full Tracklists**: Returns compact Top-N summaries (`s1-c1`, `s1-c2`, ...) while caching every file in memory. Call `get_candidate_files(candidate_id)` to inspect all tracks of a 32-track or 200-track box set with **zero extra network calls**, then use `download_candidate(candidate_id, indices=[...]/filenames=[...])` to download only the tracks you want (or omit both to download the whole album).
+- **Direct Peer Directory Browsing**: Call `browse_user_directory(username, directory_prefix=...)` to explore a favorite peer's shared folders directly with prefix filtering, capped output, and clear timeout/rejection diagnostics.
 - **Batch Playlist & Album Hunting**: Feed up to 50 tracks or albums to generate a **preview match table** with `#1` primary and `#2` distinct-peer backup sources (`auto_enqueue=False` by default), then confirm with `enqueue_batch` (or set `auto_enqueue=True` to start immediately).
 - **Download Monitoring & Auto Re-Source Retry**: Summarize active, queued, completed, and failed transfers; cancel/remove stuck items cleanly (handling `slskd 0.26.2`'s two-step cancel-then-remove behavior) and automatically re-search while excluding the failed peer.
 - **Flexible `slskd` Lifecycle**: Connect to an existing remote/Docker/NAS `slskd` instance, **or** enable `SLSKD_AUTO_START=true` to spawn a detached local `slskd` on demand (survives chat restarts so queued downloads finish) and stop it safely when idle.
@@ -133,7 +134,9 @@ Add this to your MCP client configuration (e.g., Antigravity `~/.gemini/config/m
 | `service_status` | Check `slskd` reachability, Soulseek login state, Web UI URL, and download counts |
 | `stop_service` | Gracefully stop local `slskd` (blocks if active/queued downloads exist unless `force=True`) |
 | `search_music` | Search Soulseek, cluster album folders, score by availability & completeness, return Top-N short IDs (`format_filter`, `min_bitrate`, `exclude_users`) |
-| `download_candidate` | Enqueue a candidate by `candidate_id` (entire album folder + optional cover/cue/log extras, or single track) |
+| `get_candidate_files` | Return the full cached 1-based indexed file list for a `candidate_id` with zero network calls (ideal for large albums/box sets) |
+| `download_candidate` | Enqueue an entire candidate album or a partial subset via `indices` / `filenames` (or raw `username` + `files`) |
+| `browse_user_directory` | Browse a specific peer's shared directories via `slskd` with optional `directory_prefix` filtering and file `limit` |
 | `batch_search_playlist` | Batch-search up to 50 tracks/albums with a preview match table (`#1` primary + `#2` distinct-peer backup; `auto_enqueue=False` default) |
 | `enqueue_batch` | Confirm and enqueue selected indices (or `#2` backups) from a batch preview |
 | `get_downloads` | Summarize active, queued, completed, and failed transfers with peer & transfer IDs |
@@ -142,6 +145,8 @@ Add this to your MCP client configuration (e.g., Antigravity `~/.gemini/config/m
 ### Example Prompts
 
 - *"Search Soulseek for Ryuichi Sakamoto's Merry Christmas Mr. Lawrence in FLAC and show me the fastest free-slot albums."*
+- *"Show me the full tracklist of candidate `s1-c1`, then download only tracks 1, 4, and 7."*
+- *"Browse peer `audiophile`'s shared folders under `Music/Ambient` and show me what albums they have."*
 - *"Download candidate `s1-c1` with cover art included."*
 - *"Here's a 10-track playlist — find high-quality MP3 320kbps sources and show me a preview table before downloading."*
 - *"Check my download queue. If anything timed out or errored, cancel it and find a different peer."*

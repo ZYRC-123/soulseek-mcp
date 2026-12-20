@@ -319,6 +319,144 @@ async def test_batch_search_prefers_distinct_peers_for_primary_and_backup(
     assert item["backup"]["username"] == "second_peer"
 
 
+async def test_get_candidate_files_uses_cache_without_network_and_partial_download(
+    service: SoulseekService,
+):
+    with respx.mock:
+        _mock_server_ready()
+        respx.post("http://127.0.0.1:5030/api/v0/searches").mock(
+            return_value=httpx.Response(200, json={"id": "s-big"})
+        )
+        respx.get("http://127.0.0.1:5030/api/v0/searches/s-big").mock(
+            return_value=httpx.Response(200, json={"id": "s-big", "isComplete": True})
+        )
+        respx.get("http://127.0.0.1:5030/api/v0/searches/s-big/responses").mock(
+            return_value=httpx.Response(
+                200,
+                json=[
+                    {
+                        "username": "collector",
+                        "hasFreeUploadSlot": True,
+                        "queueLength": 0,
+                        "uploadSpeed": 2_000_000,
+                        "files": [
+                            {
+                                "filename": rf"Music\BigAlbum\{i:02d} Track {i}.flac",
+                                "size": 20_000_000,
+                                "length": 200 + i,
+                                "bitDepth": 16,
+                                "sampleRate": 44100,
+                            }
+                            for i in range(1, 9)
+                        ]
+                        + [{"filename": r"Music\BigAlbum\cover.jpg", "size": 400_000}],
+                    }
+                ],
+            )
+        )
+        respx.delete("http://127.0.0.1:5030/api/v0/searches/s-big").mock(
+            return_value=httpx.Response(204)
+        )
+
+        search_res = await service.search_music("BigAlbum", mode="album")
+        assert search_res["candidates"][0]["has_more_tracks"] is True
+        cid = search_res["candidates"][0]["candidate_id"]
+
+    # Outside respx.mock (zero network mocks active): get_candidate_files MUST succeed from cache!
+    cached = await service.get_candidate_files(cid, include_extras=True)
+    assert cached["found"] is True
+    assert cached["audio_count"] == 8
+    assert cached["extras_count"] == 1
+    assert cached["total_files"] == 9
+    assert cached["files"][0]["index"] == 1
+    assert cached["files"][8]["basename"] == "cover.jpg"
+
+    missing = await service.get_candidate_files("s999-c999")
+    assert missing["found"] is False
+    assert "error" in missing
+
+    # Partial download by indices + filenames
+    with respx.mock:
+        _mock_server_ready()
+        enqueue_route = respx.post(
+            "http://127.0.0.1:5030/api/v0/transfers/downloads/collector"
+        ).mock(return_value=httpx.Response(201, json={"enqueued": []}))
+
+        partial = await service.download_candidate(
+            candidate_id=cid,
+            indices=[2, 5],
+            filenames=["cover.jpg"],
+        )
+        assert partial["enqueued"] is True
+        assert partial["partial"] is True
+        assert partial["file_count"] == 3
+        assert partial["total_candidate_files"] == 9
+        assert partial["selected_files"] == ["02 Track 2.flac", "05 Track 5.flac", "cover.jpg"]
+        assert enqueue_route.called
+        sent_body = enqueue_route.calls[0].request.content.decode("utf-8")
+        assert "02 Track 2.flac" in sent_body
+        assert "05 Track 5.flac" in sent_body
+        assert "cover.jpg" in sent_body
+        assert "01 Track 1.flac" not in sent_body
+
+        # Out-of-range indices should fail cleanly without calling slskd
+        bad = await service.download_candidate(candidate_id=cid, indices=[999])
+        assert bad["enqueued"] is False
+        assert bad["unmatched_indices"] == [999]
+        assert enqueue_route.call_count == 1
+
+
+@respx.mock
+async def test_browse_user_directory_success_and_error_handling(service: SoulseekService):
+    _mock_server_ready()
+    respx.get("http://127.0.0.1:5030/api/v0/users/good_peer/browse").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "directories": [
+                    {
+                        "name": r"Music\Jazz\Miles Davis",
+                        "files": [
+                            {
+                                "filename": "01 So What.flac",
+                                "size": 35_000_000,
+                                "length": 562,
+                                "bitDepth": 16,
+                                "sampleRate": 44100,
+                            }
+                        ],
+                    },
+                    {
+                        "name": r"Music\Pop\Other",
+                        "files": [{"filename": "01 Pop.mp3", "size": 5_000_000}],
+                    },
+                ]
+            },
+        )
+    )
+
+    ok = await service.browse_user_directory("good_peer", directory_prefix="Music/Jazz", limit=50)
+    assert ok["browsed"] is True
+    assert ok["returned_files"] == 1
+    assert ok["files"][0]["filename"] == r"Music\Jazz\Miles Davis\01 So What.flac"
+
+    # Peer timeout -> clear message
+    respx.get("http://127.0.0.1:5030/api/v0/users/slow_peer/browse").mock(
+        return_value=httpx.Response(504, text="The operation timed out")
+    )
+    timed_out = await service.browse_user_directory("slow_peer")
+    assert timed_out["browsed"] is False
+    assert "timed out" in timed_out["error"].lower()
+
+    # Peer rejected/denied -> clear message
+    respx.get("http://127.0.0.1:5030/api/v0/users/private_peer/browse").mock(
+        return_value=httpx.Response(500, text="Browse request rejected by user")
+    )
+    rejected = await service.browse_user_directory("private_peer")
+    assert rejected["browsed"] is False
+    assert "rejected" in rejected["error"].lower()
+
+
 async def test_mcp_server_registers_all_expected_tools(service: SoulseekService):
     mcp = create_mcp_server(service)
     tools = await mcp.list_tools()
@@ -327,9 +465,14 @@ async def test_mcp_server_registers_all_expected_tools(service: SoulseekService)
         "service_status",
         "stop_service",
         "search_music",
+        "get_candidate_files",
         "download_candidate",
+        "browse_user_directory",
         "batch_search_playlist",
         "enqueue_batch",
         "get_downloads",
         "manage_download",
     }
+    assert "get_candidate_files" in (mcp.instructions or "")
+    assert "indices" in (mcp.instructions or "")
+    assert "filenames" in (mcp.instructions or "")

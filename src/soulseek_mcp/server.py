@@ -11,6 +11,7 @@ from typing import Any, Literal
 from mcp.server.mcpserver import MCPServer
 
 from soulseek_mcp.client import (
+    SlskdApiError,
     SlskdClient,
     SlskdConnectionError,
     SlskdError,
@@ -21,6 +22,7 @@ from soulseek_mcp.lifecycle import SlskdLifecycleManager
 from soulseek_mcp.ranking import (
     BatchMatchEntry,
     CandidateStore,
+    parse_browse_response,
     rank_search_responses,
     split_remote_path,
 )
@@ -162,10 +164,51 @@ class SoulseekService:
             "returned_candidates": len(ranked),
             "candidates": [c.to_summary_dict() for c in ranked],
             "next_step": (
-                "Call download_candidate(candidate_id=...) to enqueue a chosen candidate."
+                "Call get_candidate_files(candidate_id=...) to inspect the full cached tracklist "
+                "(no network call), or download_candidate(candidate_id=...) to enqueue the whole "
+                "album or pass indices/filenames for a partial download."
                 if ranked
                 else "No matching results found. Try broader keywords, relaxing format_filter, "
                 "or increasing wait_seconds."
+            ),
+        }
+
+    async def get_candidate_files(
+        self,
+        candidate_id: str,
+        *,
+        include_extras: bool = True,
+    ) -> dict[str, Any]:
+        cand = self.store.get_candidate(candidate_id)
+        if cand is None:
+            return {
+                "found": False,
+                "candidate_id": candidate_id,
+                "error": (
+                    f"Unknown or expired candidate_id '{candidate_id}'. "
+                    "Run search_music again to obtain a fresh candidate_id."
+                ),
+            }
+
+        files = cand.indexed_files(include_extras=include_extras)
+        total_bytes = sum(int(f["size"]) for f in files)
+        return {
+            "found": True,
+            "candidate_id": cand.candidate_id,
+            "mode": cand.mode,
+            "username": cand.username,
+            "title": cand.title,
+            "directory": cand.directory,
+            "format": cand.format_summary,
+            "include_extras": include_extras,
+            "audio_count": len(cand.audio_files),
+            "extras_count": len(cand.extra_files) if include_extras and cand.mode == "album" else 0,
+            "total_files": len(files),
+            "total_size_mb": round(total_bytes / (1024 * 1024), 2),
+            "files": files,
+            "next_step": (
+                f"Call download_candidate(candidate_id='{cand.candidate_id}', indices=[...]) "
+                "or filenames=[...] to download specific tracks, or omit both to download all."
             ),
         }
 
@@ -174,6 +217,8 @@ class SoulseekService:
         *,
         candidate_id: str | None = None,
         include_extras: bool = True,
+        indices: list[int] | None = None,
+        filenames: list[str] | None = None,
         username: str | None = None,
         files: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
@@ -190,20 +235,52 @@ class SoulseekService:
                             "Run search_music again to obtain a fresh candidate_id."
                         ),
                     }
-                file_payload = cand.files_for_download(include_extras=include_extras)
+                is_partial = indices is not None or filenames is not None
+                all_pool = cand.ordered_files(include_extras=include_extras)
+                selected_files, unmatched_indices, unmatched_filenames = cand.select_files(
+                    include_extras=include_extras,
+                    indices=indices,
+                    filenames=filenames,
+                )
+                if not selected_files:
+                    return {
+                        "enqueued": False,
+                        "candidate_id": cand.candidate_id,
+                        "total_candidate_files": len(all_pool),
+                        "unmatched_indices": unmatched_indices,
+                        "unmatched_filenames": unmatched_filenames,
+                        "error": (
+                            "No cached files matched the requested indices/filenames. "
+                            f"Call get_candidate_files(candidate_id='{cand.candidate_id}') "
+                            "to check valid 1-based indices and filenames."
+                        ),
+                    }
+
+                file_payload = [f.to_enqueue_dict() for f in selected_files]
                 await self.client.enqueue_download(cand.username, file_payload)
                 total_bytes = sum(int(f.get("size", 0)) for f in file_payload)
-                return {
+                response: dict[str, Any] = {
                     "enqueued": True,
                     "candidate_id": cand.candidate_id,
                     "username": cand.username,
                     "title": cand.title,
                     "mode": cand.mode,
                     "format": cand.format_summary,
+                    "partial": is_partial,
                     "file_count": len(file_payload),
+                    "total_candidate_files": len(all_pool),
                     "total_size_mb": round(total_bytes / (1024 * 1024), 2),
                     "web_ui_url": self.settings.slskd_url,
                 }
+                if is_partial:
+                    response["selected_files"] = [
+                        split_remote_path(f.filename)[1] for f in selected_files
+                    ]
+                    if unmatched_indices:
+                        response["unmatched_indices"] = unmatched_indices
+                    if unmatched_filenames:
+                        response["unmatched_filenames"] = unmatched_filenames
+                return response
 
             if username and files:
                 await self.client.enqueue_download(username, files)
@@ -227,6 +304,88 @@ class SoulseekService:
         return {
             "enqueued": False,
             "error": "Provide either candidate_id (from search_music) or both username and files.",
+        }
+
+    async def browse_user_directory(
+        self,
+        username: str,
+        *,
+        directory_prefix: str | None = None,
+        limit: int = 500,
+    ) -> dict[str, Any]:
+        cleaned_user = username.strip()
+        if not cleaned_user:
+            return {"browsed": False, "error": "username must not be empty."}
+
+        try:
+            ready_info = await self.lifecycle.ensure_ready()
+            raw = await self.client.browse_user(cleaned_user)
+        except SlskdApiError as exc:
+            detail_lower = exc.detail.lower()
+            if exc.status_code == 404 or "not found" in detail_lower or "offline" in detail_lower:
+                reason = f"Peer '{cleaned_user}' appears offline or does not exist."
+            elif (
+                exc.status_code in (408, 504)
+                or "timed out" in detail_lower
+                or "timeout" in detail_lower
+            ):
+                reason = (
+                    f"Browsing peer '{cleaned_user}' timed out (their share list may be very "
+                    "large or they did not respond in time)."
+                )
+            elif "denied" in detail_lower or "reject" in detail_lower or exc.status_code == 403:
+                reason = f"Peer '{cleaned_user}' denied or rejected the browse request."
+            else:
+                reason = (
+                    f"Peer '{cleaned_user}' could not be browsed (the peer may have disabled "
+                    f"browsing, be offline, or timed out): {exc}"
+                )
+            return {
+                "browsed": False,
+                "username": cleaned_user,
+                "directory_prefix": directory_prefix,
+                "error": reason,
+            }
+        except SlskdConnectionError as exc:
+            err_lower = str(exc).lower()
+            if "timeout" in err_lower:
+                msg = (
+                    f"Timed out waiting for peer '{cleaned_user}' to send their shared file list "
+                    f"({exc})."
+                )
+            else:
+                msg = str(exc)
+            return {
+                "browsed": False,
+                "username": cleaned_user,
+                "directory_prefix": directory_prefix,
+                "error": msg,
+            }
+        except SlskdError as exc:
+            return {
+                "browsed": False,
+                "username": cleaned_user,
+                "directory_prefix": directory_prefix,
+                "error": str(exc),
+            }
+
+        parsed = parse_browse_response(raw, directory_prefix=directory_prefix, limit=limit)
+        return {
+            "browsed": True,
+            "username": cleaned_user,
+            "auto_started_slskd": bool(ready_info.get("auto_started")),
+            **parsed,
+            "next_step": (
+                "Pass selected {\"filename\", \"size\"} items to "
+                f"download_candidate(username='{cleaned_user}', files=[...]) to enqueue downloads."
+                if parsed["files"]
+                else (
+                    "No unlocked files matched directory_prefix. Try a shorter prefix or omit "
+                    "directory_prefix to inspect top-level directories."
+                    if directory_prefix
+                    else f"Peer '{cleaned_user}' has no unlocked shared files visible."
+                )
+            ),
         }
 
     async def batch_search_playlist(
@@ -532,7 +691,14 @@ def create_mcp_server(service: SoulseekService | None = None) -> MCPServer:
             "Use search_music to find ranked album/track candidates (default ranking is "
             "format-neutral and prioritizes free upload slots, short queues, speed, and "
             "completeness; pass format_filter only when the user asks for a specific format). "
-            "Use download_candidate with a candidate_id to enqueue downloads. "
+            "When you need to inspect the full tracklist of a candidate album (especially large "
+            "multi-disc or box-set releases), ALWAYS call get_candidate_files(candidate_id=...) "
+            "first — it reads directly from memory with zero network calls instead of running "
+            "repeated searches. "
+            "Use download_candidate(candidate_id=...) to enqueue the whole album, or pass "
+            "indices=[...] / filenames=[...] to download only selected tracks from that candidate. "
+            "Use browse_user_directory(username=..., directory_prefix=...) when you want to "
+            "explore a specific peer's shared folders directly. "
             "For playlists or multiple items, use batch_search_playlist (preview by default) "
             "followed by enqueue_batch after user confirmation unless the user asked to "
             "download immediately."
@@ -593,25 +759,77 @@ def create_mcp_server(service: SoulseekService | None = None) -> MCPServer:
         )
 
     @mcp.tool()
+    async def get_candidate_files(
+        candidate_id: str,
+        include_extras: bool = True,
+    ) -> dict[str, Any]:
+        """Return the full cached file list for a candidate_id without making any network calls.
+
+        Use this first whenever you need to view a complete album tracklist (e.g. 32-track or
+        200-track box sets) before picking specific tracks to download with download_candidate.
+
+        Args:
+            candidate_id: Short ID returned by search_music (e.g. "s1-c1").
+            include_extras: Include cover art / cue / log files in the 1-based indexed list.
+        """
+        return await svc.get_candidate_files(candidate_id, include_extras=include_extras)
+
+    @mcp.tool()
     async def download_candidate(
         candidate_id: str | None = None,
         include_extras: bool = True,
+        indices: list[int] | None = None,
+        filenames: list[str] | None = None,
         username: str | None = None,
         files: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
-        """Enqueue a ranked candidate (entire album folder or single track) for download in slskd.
+        """Enqueue a full ranked candidate OR a selected subset of its tracks for download.
+
+        Call get_candidate_files(candidate_id=...) first to inspect full tracklists and 1-based
+        indices. Pass indices and/or filenames to download only specific tracks; omit both to
+        download the entire candidate album (backward-compatible default).
 
         Args:
             candidate_id: Short ID returned by search_music (e.g. "s1-c1"). Preferred.
-            include_extras: When downloading an album, also include cover art / cue / log files.
-            username: Optional raw Soulseek peer username (fallback when not using candidate_id).
+            include_extras: Include cover art / cue / log files when downloading an album (also
+                controls whether extras are included in the 1-based index pool).
+            indices: Optional 1-based file indices from get_candidate_files for partial download.
+            filenames: Optional remote filenames or basenames from get_candidate_files for
+                partial download.
+            username: Optional raw Soulseek peer username (fallback when not using candidate_id,
+                e.g. for files discovered via browse_user_directory).
             files: Optional raw list of {"filename": str, "size": int} dicts (fallback).
         """
         return await svc.download_candidate(
             candidate_id=candidate_id,
             include_extras=include_extras,
+            indices=indices,
+            filenames=filenames,
             username=username,
             files=files,
+        )
+
+    @mcp.tool()
+    async def browse_user_directory(
+        username: str,
+        directory_prefix: str | None = None,
+        limit: int = 500,
+    ) -> dict[str, Any]:
+        """Browse a specific Soulseek peer's shared directories via slskd and filter by prefix.
+
+        Returns a structured, clear error if the peer is offline, rejects browsing, or times out.
+        Use returned {"filename", "size"} items with download_candidate(username=..., files=[...]).
+
+        Args:
+            username: Exact Soulseek peer username to browse.
+            directory_prefix: Optional folder prefix or path fragment to filter results
+                (case-insensitive, accepts both '/' and '\\').
+            limit: Maximum number of unlocked files to return (1-2000, default 500).
+        """
+        return await svc.browse_user_directory(
+            username,
+            directory_prefix=directory_prefix,
+            limit=limit,
         )
 
     @mcp.tool()
