@@ -80,6 +80,22 @@ def parse_format_filter(format_filter: str | None) -> tuple[str, set[str]]:
     return "custom", exts
 
 
+def format_duration(length_seconds: int | None) -> str | None:
+    """Format duration in seconds as m:ss (or h:mm:ss for 1h+ tracks)."""
+    if not length_seconds or length_seconds <= 0:
+        return None
+    hours, rem = divmod(length_seconds, 3600)
+    mins, secs = divmod(rem, 60)
+    if hours:
+        return f"{hours}:{mins:02d}:{secs:02d}"
+    return f"{mins}:{secs:02d}"
+
+
+def normalize_remote_path(path: str) -> str:
+    """Normalize a remote Soulseek path for separator- and case-insensitive comparison."""
+    return path.replace("\\", "/").strip("/").lower()
+
+
 @dataclass(slots=True)
 class RemoteFile:
     """Parsed metadata for a single file returned by a Soulseek peer."""
@@ -96,6 +112,23 @@ class RemoteFile:
 
     def to_enqueue_dict(self) -> dict[str, Any]:
         return {"filename": self.filename, "size": self.size}
+
+    def to_detail_dict(self, index: int) -> dict[str, Any]:
+        _, basename = split_remote_path(self.filename)
+        return {
+            "index": index,
+            "filename": self.filename,
+            "basename": basename,
+            "kind": "audio" if self.is_audio else "extra",
+            "extension": self.extension,
+            "size": self.size,
+            "size_mb": round(self.size / (1024 * 1024), 2),
+            "duration": format_duration(self.length_seconds),
+            "duration_seconds": self.length_seconds,
+            "bitrate": self.bitrate,
+            "bit_depth": self.bit_depth,
+            "sample_rate": self.sample_rate,
+        }
 
 
 @dataclass(slots=True)
@@ -135,19 +168,84 @@ class RankedCandidate:
         if self.mode == "album":
             sample_names = [split_remote_path(f.filename)[1] for f in self.audio_files[:5]]
             payload["sample_tracks"] = sample_names
+            if len(self.audio_files) > 5:
+                payload["has_more_tracks"] = True
         else:
             f = self.audio_files[0]
             payload["filename"] = split_remote_path(f.filename)[1]
-            if f.length_seconds:
-                mins, secs = divmod(f.length_seconds, 60)
-                payload["duration"] = f"{mins}:{secs:02d}"
+            duration = format_duration(f.length_seconds)
+            if duration:
+                payload["duration"] = duration
         return payload
 
-    def files_for_download(self, *, include_extras: bool = True) -> list[dict[str, Any]]:
+    def ordered_files(self, *, include_extras: bool = True) -> list[RemoteFile]:
         selected = list(self.audio_files)
         if include_extras and self.mode == "album":
             selected.extend(self.extra_files)
-        return [f.to_enqueue_dict() for f in selected]
+        return selected
+
+    def indexed_files(self, *, include_extras: bool = True) -> list[dict[str, Any]]:
+        return [
+            rf.to_detail_dict(idx)
+            for idx, rf in enumerate(self.ordered_files(include_extras=include_extras), start=1)
+        ]
+
+    def select_files(
+        self,
+        *,
+        include_extras: bool = True,
+        indices: list[int] | None = None,
+        filenames: list[str] | None = None,
+    ) -> tuple[list[RemoteFile], list[int], list[str]]:
+        """Select all files or a subset by 1-based indices and/or filenames/basenames."""
+        pool = self.ordered_files(include_extras=include_extras)
+        if indices is None and filenames is None:
+            return pool, [], []
+
+        selected_positions: set[int] = set()
+        unmatched_indices: list[int] = []
+        unmatched_filenames: list[str] = []
+
+        for idx in indices or []:
+            if isinstance(idx, int) and 1 <= idx <= len(pool):
+                selected_positions.add(idx - 1)
+            else:
+                unmatched_indices.append(idx)
+
+        if filenames:
+            by_exact_full: dict[str, list[int]] = {}
+            by_exact_base: dict[str, list[int]] = {}
+            by_norm_full: dict[str, list[int]] = {}
+            by_norm_base: dict[str, list[int]] = {}
+            for pos, rf in enumerate(pool):
+                _, base = split_remote_path(rf.filename)
+                by_exact_full.setdefault(rf.filename, []).append(pos)
+                by_exact_base.setdefault(base, []).append(pos)
+                by_norm_full.setdefault(normalize_remote_path(rf.filename), []).append(pos)
+                by_norm_base.setdefault(base.lower(), []).append(pos)
+
+            for raw_name in filenames:
+                needle = raw_name.strip()
+                if not needle:
+                    continue
+                norm_needle = normalize_remote_path(needle)
+                _, needle_base = split_remote_path(needle)
+                matched = (
+                    by_exact_full.get(needle)
+                    or by_exact_base.get(needle)
+                    or by_norm_full.get(norm_needle)
+                    or by_norm_base.get(needle_base.lower())
+                )
+                if matched:
+                    selected_positions.update(matched)
+                else:
+                    unmatched_filenames.append(raw_name)
+
+        selected = [pool[pos] for pos in sorted(selected_positions)]
+        return selected, unmatched_indices, unmatched_filenames
+
+    def files_for_download(self, *, include_extras: bool = True) -> list[dict[str, Any]]:
+        return [f.to_enqueue_dict() for f in self.ordered_files(include_extras=include_extras)]
 
 
 def _matches_format(
@@ -343,6 +441,7 @@ def rank_search_responses(
                     continue
 
                 matching_audio.sort(key=lambda x: x.filename.lower())
+                extra_list.sort(key=lambda x: x.filename.lower())
                 _, folder_name = split_remote_path(parent_dir)
                 haystack = f"{parent_dir} " + " ".join(
                     split_remote_path(f.filename)[1] for f in matching_audio[:10]
@@ -465,3 +564,122 @@ class CandidateStore:
 
     def get_batch(self, batch_id: str) -> list[BatchMatchEntry] | None:
         return self._batches.get(batch_id)
+
+
+def _join_remote_path(directory: str, filename: str) -> str:
+    """Return a full Soulseek remote path, preserving filename if already path-qualified."""
+    if not directory or "\\" in filename or "/" in filename:
+        return filename
+    sep = "/" if ("/" in directory and "\\" not in directory) else "\\"
+    trimmed = directory.rstrip("/\\")
+    return f"{trimmed}{sep}{filename}"
+
+
+def _directory_matches_prefix(directory: str, norm_prefix: str) -> bool:
+    if not norm_prefix:
+        return True
+    norm_dir = normalize_remote_path(directory)
+    return norm_dir.startswith(norm_prefix) or norm_prefix in norm_dir
+
+
+def parse_browse_response(
+    raw: dict[str, Any],
+    *,
+    directory_prefix: str | None = None,
+    limit: int = 500,
+) -> dict[str, Any]:
+    """Flatten, filter, and cap a slskd /api/v0/users/{username}/browse response."""
+    norm_prefix = normalize_remote_path(directory_prefix or "")
+    cap = max(1, min(limit, 2000))
+
+    total_directories = 0
+    matched_directories: list[str] = []
+    matched_dir_set: set[str] = set()
+    total_matching_files = 0
+    locked_files_skipped = 0
+    files_out: list[dict[str, Any]] = []
+
+    def _walk_directory(dir_obj: dict[str, Any]) -> None:
+        nonlocal total_directories, total_matching_files, locked_files_skipped
+        dir_name = str(dir_obj.get("name") or dir_obj.get("fullName") or "")
+        if dir_name or dir_obj.get("files"):
+            total_directories += 1
+
+        if _directory_matches_prefix(dir_name, norm_prefix):
+            raw_files = dir_obj.get("files") or []
+            if dir_name and dir_name not in matched_dir_set and raw_files:
+                matched_dir_set.add(dir_name)
+                matched_directories.append(dir_name)
+
+            for raw_file in raw_files:
+                if raw_file.get("isLocked"):
+                    locked_files_skipped += 1
+                    continue
+                raw_name = str(
+                    raw_file.get("filename")
+                    or raw_file.get("fullName")
+                    or raw_file.get("name")
+                    or ""
+                )
+                size = int(raw_file.get("size") or raw_file.get("length") or 0)
+                if not raw_name:
+                    continue
+                full_filename = _join_remote_path(dir_name, raw_name)
+                parent_dir, basename = split_remote_path(full_filename)
+                ext = get_extension(full_filename)
+                length_val = raw_file.get("length")
+                # In slskd Search/Browse File objects, `size` is bytes and `length` is seconds;
+                # if `size` was missing and we fell back to `length`, don't treat bytes as seconds.
+                duration_sec = (
+                    int(length_val)
+                    if (raw_file.get("size") is not None and length_val)
+                    else None
+                )
+
+                total_matching_files += 1
+                if len(files_out) < cap:
+                    files_out.append(
+                        {
+                            "index": total_matching_files,
+                            "directory": parent_dir or dir_name,
+                            "filename": full_filename,
+                            "basename": basename,
+                            "extension": ext,
+                            "size": size,
+                            "size_mb": round(size / (1024 * 1024), 2),
+                            "duration": format_duration(duration_sec),
+                            "bitrate": (
+                                int(raw_file["bitRate"]) if raw_file.get("bitRate") else None
+                            ),
+                            "bit_depth": int(raw_file["bitDepth"])
+                            if raw_file.get("bitDepth")
+                            else None,
+                            "sample_rate": int(raw_file["sampleRate"])
+                            if raw_file.get("sampleRate")
+                            else None,
+                        }
+                    )
+
+        for sub in dir_obj.get("directories") or []:
+            if isinstance(sub, dict):
+                _walk_directory(sub)
+
+    for top_dir in raw.get("directories") or []:
+        if isinstance(top_dir, dict):
+            _walk_directory(top_dir)
+
+    locked_dirs = raw.get("lockedDirectories") or []
+    locked_dir_count = int(raw.get("lockedDirectoryCount") or len(locked_dirs))
+
+    return {
+        "directory_prefix": directory_prefix,
+        "total_directories": total_directories,
+        "matched_directories_count": len(matched_directories),
+        "matched_directories": matched_directories[:50],
+        "locked_directory_count": locked_dir_count,
+        "locked_files_skipped": locked_files_skipped,
+        "total_matching_files": total_matching_files,
+        "returned_files": len(files_out),
+        "truncated": total_matching_files > len(files_out),
+        "files": files_out,
+    }

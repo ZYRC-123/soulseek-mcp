@@ -138,12 +138,14 @@ class SlskdClient:
         *,
         params: dict[str, Any] | None = None,
         json_body: Any = None,
+        timeout: float | None = None,
     ) -> Any:
         url = f"{self._settings.slskd_url}{path}"
         headers = self._headers()
         if json_body is not None:
             headers["Content-Type"] = "application/json"
 
+        effective_timeout = timeout if timeout is not None else self._settings.slskd_http_timeout
         last_exc: httpx.RequestError | None = None
         max_attempts = 2 if method in ("GET", "DELETE") else 1
         response: httpx.Response | None = None
@@ -155,9 +157,7 @@ class SlskdClient:
                         method, url, params=params, json=json_body, headers=headers
                     )
                 else:
-                    async with httpx.AsyncClient(
-                        timeout=self._settings.slskd_http_timeout
-                    ) as client:
+                    async with httpx.AsyncClient(timeout=effective_timeout) as client:
                         response = await client.request(
                             method, url, params=params, json=json_body, headers=headers
                         )
@@ -292,3 +292,19 @@ class SlskdClient:
 
     async def remove_completed_downloads(self) -> None:
         await self._request("DELETE", "/api/v0/transfers/downloads/all/completed")
+
+    # --- Users / Browse ---
+
+    async def browse_user(
+        self, username: str, *, timeout: float | None = None
+    ) -> dict[str, Any]:
+        encoded_user = quote(username, safe="")
+        browse_timeout = (
+            timeout if timeout is not None else max(self._settings.slskd_http_timeout, 45.0)
+        )
+        data = await self._request(
+            "GET",
+            f"/api/v0/users/{encoded_user}/browse",
+            timeout=browse_timeout,
+        )
+        return data if isinstance(data, dict) else {}
